@@ -1056,3 +1056,123 @@ class APIV3WithdrawnTestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         results = response.data["results"]
         self.assertEqual(len(results), 0)
+
+
+class APIV3MaxAdvisoriesBulkTestCase(APITestCase):
+    def setUp(self):
+        self.logger = TestLogger()
+        self.allow_request_patcher = patch(
+            "vulnerabilities.throttling.PermissionBasedUserRateThrottle.allow_request",
+            return_value=True,
+        )
+        self.allow_request_patcher.start()
+        self.addCleanup(self.allow_request_patcher.stop)
+
+        self.anon_patcher = patch(
+            "rest_framework.throttling.AnonRateThrottle.allow_request",
+            return_value=True,
+        )
+        self.anon_patcher.start()
+        self.addCleanup(self.anon_patcher.stop)
+
+        self.over_limit_affected = PackageV2.objects.from_purl(purl="pkg:deb/debian/openssl@1.0.0")
+        self.over_limit_fixed = PackageV2.objects.from_purl(purl="pkg:deb/debian/openssl@1.0.1")
+        self.under_limit_affected = PackageV2.objects.from_purl(purl="pkg:deb/debian/curl@1.0.0")
+        self.under_limit_fixed = PackageV2.objects.from_purl(purl="pkg:deb/debian/curl@1.0.1")
+
+        self.advisories = []
+        for idx in range(1, 4):
+            advisory = insert_advisory_v2(
+                advisory=AdvisoryDataV2(
+                    summary=f"Advisory {idx}",
+                    advisory_id=f"CVE-2025-100{idx}",
+                    url=f"https://example.com/advisory/{idx}",
+                ),
+                pipeline_id="debian_importer_v2",
+                datasource_id="debian",
+                logger=self.logger.write,
+            )
+            advisory.is_latest = True
+            advisory._all_impacts_unfurled_at = timezone.now()
+            advisory.save()
+            self.advisories.append(advisory)
+
+            impact = ImpactedPackage.objects.create(
+                advisory=advisory,
+                base_purl="pkg:deb/debian/openssl",
+            )
+            impact.affecting_packages.add(self.over_limit_affected)
+            impact.fixed_by_packages.add(self.over_limit_fixed)
+
+        # Share the first advisory with the under-limit package to also guard against
+        # partial-list overwrites when another package fetches a subset of advisories.
+        shared_impact = ImpactedPackage.objects.create(
+            advisory=self.advisories[0],
+            base_purl="pkg:deb/debian/curl",
+        )
+        shared_impact.affecting_packages.add(self.under_limit_affected)
+        shared_impact.fixed_by_packages.add(self.under_limit_fixed)
+
+        self.client = APIClient(enforce_csrf_checks=True)
+
+    def test_max_advisories_mixed_bulk_affected(self):
+        url = reverse("package-v3-list")
+        response = self.client.post(
+            url,
+            data={
+                "purls": [
+                    "pkg:deb/debian/openssl@1.0.0",
+                    "pkg:deb/debian/curl@1.0.0",
+                ],
+                "details": True,
+                "max_advisories": 2,
+            },
+            format="json",
+            HTTP_USER_AGENT="VCIO_API_AGENT",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results_by_purl = {item["purl"]: item for item in response.data["results"]}
+
+        over_limit = results_by_purl["pkg:deb/debian/openssl@1.0.0"]
+        self.assertNotIn("affected_by_vulnerabilities", over_limit)
+        self.assertIn("affected_by_vulnerabilities_url", over_limit)
+
+        under_limit = results_by_purl["pkg:deb/debian/curl@1.0.0"]
+        self.assertNotIn("affected_by_vulnerabilities_url", under_limit)
+        self.assertEqual(len(under_limit["affected_by_vulnerabilities"]), 1)
+        self.assertEqual(
+            under_limit["affected_by_vulnerabilities"][0]["advisory_id"],
+            "CVE-2025-1001",
+        )
+
+    def test_max_advisories_mixed_bulk_fixing(self):
+        url = reverse("package-v3-list")
+        response = self.client.post(
+            url,
+            data={
+                "purls": [
+                    "pkg:deb/debian/openssl@1.0.1",
+                    "pkg:deb/debian/curl@1.0.1",
+                ],
+                "details": True,
+                "max_advisories": 2,
+            },
+            format="json",
+            HTTP_USER_AGENT="VCIO_API_AGENT",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results_by_purl = {item["purl"]: item for item in response.data["results"]}
+
+        over_limit = results_by_purl["pkg:deb/debian/openssl@1.0.1"]
+        self.assertNotIn("fixing_vulnerabilities", over_limit)
+        self.assertIn("fixing_vulnerabilities_url", over_limit)
+
+        under_limit = results_by_purl["pkg:deb/debian/curl@1.0.1"]
+        self.assertNotIn("fixing_vulnerabilities_url", under_limit)
+        self.assertEqual(len(under_limit["fixing_vulnerabilities"]), 1)
+        self.assertEqual(
+            under_limit["fixing_vulnerabilities"][0]["advisory_id"],
+            "CVE-2025-1001",
+        )

@@ -912,7 +912,7 @@ def get_affected_advisories_bulk(packages, max_advisories, base_url, reachabilit
     for purl, advisory_id in AdvisoryV2.objects.latest_affecting_advisory_purls_pairs(purls):
         advisory_ids_by_purl[purl].append(advisory_id)
 
-    allowed_package_ids = []
+    allowed_package_ids = set()
     allowed_advisory_ids = set()
 
     for package in packages:
@@ -922,7 +922,7 @@ def get_affected_advisories_bulk(packages, max_advisories, base_url, reachabilit
             result[package.id] = None
             continue
 
-        allowed_package_ids.append(package.id)
+        allowed_package_ids.add(package.id)
         allowed_advisory_ids.update(advisory_ids)
 
     if not allowed_package_ids:
@@ -970,6 +970,8 @@ def get_affected_advisories_bulk(packages, max_advisories, base_url, reachabilit
     advisory_by_id = {advisory.id: advisory for advisory in advisories}
 
     for package in packages:
+        if package.id not in allowed_package_ids:
+            continue
 
         package_result = []
 
@@ -1104,7 +1106,7 @@ def get_fixing_advisories_bulk(packages, max_advisories, base_url):
     for purl, advisory_id in AdvisoryV2.objects.latest_fixed_by_advisory_purls_pairs(purls):
         advisory_ids_by_purl[purl].append(advisory_id)
 
-    allowed_package_ids = []
+    allowed_package_ids = set()
     allowed_advisory_ids = set()
 
     for package in packages:
@@ -1114,7 +1116,7 @@ def get_fixing_advisories_bulk(packages, max_advisories, base_url):
             result[package.id] = None
             continue
 
-        allowed_package_ids.append(package.id)
+        allowed_package_ids.add(package.id)
         allowed_advisory_ids.update(advisory_ids)
 
     if not allowed_package_ids:
@@ -1127,6 +1129,8 @@ def get_fixing_advisories_bulk(packages, max_advisories, base_url):
     advisory_by_id = {advisory.id: advisory for advisory in advisories}
 
     for package in packages:
+        if package.id not in allowed_package_ids:
+            continue
 
         package_result = []
 
