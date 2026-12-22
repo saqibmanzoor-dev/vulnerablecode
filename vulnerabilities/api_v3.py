@@ -593,31 +593,39 @@ def get_patches_bulk(package_ids, advisory_ids):
 
     introduced_patches_map = defaultdict(list)
     fixed_patches_map = defaultdict(list)
+    seen_introduced = defaultdict(set)
+    seen_fixed = defaultdict(set)
 
     for row in introduced_rows:
         if row["commit_hash"] or row["vcs_url"]:
             key = (row["package_id"], row["impacted_package__advisory_id"])
-            introduced_patches_map[key].append(
-                {
-                    "commit_hash": row["commit_hash"],
-                    "vcs_url": row["vcs_url"],
-                }
-            )
+            patch_key = (row["commit_hash"], row["vcs_url"])
+            if patch_key not in seen_introduced[key]:
+                seen_introduced[key].add(patch_key)
+                introduced_patches_map[key].append(
+                    {
+                        "commit_hash": row["commit_hash"],
+                        "vcs_url": row["vcs_url"],
+                    }
+                )
 
     for row in fixed_rows:
         if row["commit_hash"] or row["vcs_url"]:
             key = (row["package_id"], row["impacted_package__advisory_id"])
-            fixed_patches_map[key].append(
-                {
-                    "commit_hash": row["commit_hash"],
-                    "vcs_url": row["vcs_url"],
-                }
-            )
+            patch_key = (row["commit_hash"], row["vcs_url"])
+            if patch_key not in seen_fixed[key]:
+                seen_fixed[key].add(patch_key)
+                fixed_patches_map[key].append(
+                    {
+                        "commit_hash": row["commit_hash"],
+                        "vcs_url": row["vcs_url"],
+                    }
+                )
 
     return introduced_patches_map, fixed_patches_map
 
 
-def build_patch_set_map(patches_map, advisory_ids_by_set):
+def build_patch_set_map(patches_map, advisory_ids_by_set, package_id_by_set):
     """
     Returns:
         {
@@ -632,14 +640,12 @@ def build_patch_set_map(patches_map, advisory_ids_by_set):
     result = {}
 
     for advisory_set_id, advisory_ids in advisory_ids_by_set.items():
+        package_id = package_id_by_set[advisory_set_id]
         seen = set()
         collected = []
 
-        for (package_id, advisory_id), patches in patches_map.items():
-            if advisory_id not in advisory_ids:
-                continue
-
-            for patch in patches:
+        for advisory_id in advisory_ids:
+            for patch in patches_map.get((package_id, advisory_id), ()):
                 key = (
                     patch["commit_hash"],
                     patch["vcs_url"],
@@ -815,20 +821,23 @@ def get_affected_advisories_bulk(packages, max_advisories, base_url, reachabilit
 
     introduced_patches_by_set = {}
     fixed_patches_by_set = {}
-    if reachability:
+    if reachability and package_ids_with_multiple_importers and all_advisory_ids:
+        package_id_by_set = {adv.id: adv.package_id for adv in advisory_sets}
         introduced_patches_map, fixed_patches_map = get_patches_bulk(
-            package_ids,
+            package_ids_with_multiple_importers,
             advisory_ids=all_advisory_ids,
         )
 
         introduced_patches_by_set = build_patch_set_map(
             introduced_patches_map,
             advisory_ids_by_set,
+            package_id_by_set,
         )
 
         fixed_patches_by_set = build_patch_set_map(
             fixed_patches_map,
             advisory_ids_by_set,
+            package_id_by_set,
         )
 
     for package in packages:
@@ -969,6 +978,14 @@ def get_affected_advisories_bulk(packages, max_advisories, base_url, reachabilit
 
     advisory_by_id = {advisory.id: advisory for advisory in advisories}
 
+    non_multi_introduced_patches_map = {}
+    non_multi_fixed_patches_map = {}
+    if reachability and allowed_advisory_ids:
+        non_multi_introduced_patches_map, non_multi_fixed_patches_map = get_patches_bulk(
+            allowed_package_ids,
+            advisory_ids=allowed_advisory_ids,
+        )
+
     for package in packages:
 
         package_result = []
@@ -1011,8 +1028,14 @@ def get_affected_advisories_bulk(packages, max_advisories, base_url, reachabilit
                     "exploitability": advisory.exploitability,
                     "risk_score": advisory.risk_score,
                     "fixed_by_packages": fixed_by_packages,
-                    "introduced_in_patches": introduced_patches_by_set.get(advisory_id, []),
-                    "fixed_in_patches": introduced_patches_by_set.get(advisory_id, []),
+                    "introduced_in_patches": non_multi_introduced_patches_map.get(
+                        (package.id, advisory_id),
+                        [],
+                    ),
+                    "fixed_in_patches": non_multi_fixed_patches_map.get(
+                        (package.id, advisory_id),
+                        [],
+                    ),
                     "ssvc_trees": [
                         {
                             "vector": ssvc.vector,

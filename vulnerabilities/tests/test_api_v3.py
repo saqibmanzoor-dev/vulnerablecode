@@ -1056,3 +1056,313 @@ class APIV3WithdrawnTestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         results = response.data["results"]
         self.assertEqual(len(results), 0)
+
+
+class APIV3ReachabilityPatchesBulkTestCase(APITestCase):
+    def setUp(self):
+        self.logger = TestLogger()
+        self.allow_request_patcher = patch(
+            "vulnerabilities.throttling.PermissionBasedUserRateThrottle.allow_request",
+            return_value=True,
+        )
+        self.allow_request_patcher.start()
+        self.addCleanup(self.allow_request_patcher.stop)
+
+        self.anon_patcher = patch(
+            "rest_framework.throttling.AnonRateThrottle.allow_request",
+            return_value=True,
+        )
+        self.anon_patcher.start()
+        self.addCleanup(self.anon_patcher.stop)
+
+        self.client = APIClient(enforce_csrf_checks=True)
+
+    def test_non_multi_importer_package_commit_patches(self):
+        advisory = insert_advisory_v2(
+            advisory=AdvisoryDataV2(
+                advisory_id="CVE-2025-3001",
+                affected_packages=[
+                    AffectedPackageV2(
+                        package=PackageURL(type="deb", namespace="debian", name="openssl"),
+                        affected_version_range=VersionRange.from_string("vers:deb/=1.0.0"),
+                        introduced_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/openssl/openssl",
+                                commit_hash="1111111111111111111111111111111111111111",
+                            )
+                        ],
+                        fixed_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/openssl/openssl",
+                                commit_hash="2222222222222222222222222222222222222222",
+                            )
+                        ],
+                    )
+                ],
+                url="https://security-tracker.debian.org/tracker/CVE-2025-3001",
+            ),
+            pipeline_id="debian_importer_v2",
+            logger=self.logger.write,
+            datasource_id="debian",
+        )
+        advisory.is_latest = True
+        advisory._all_impacts_unfurled_at = timezone.now()
+        advisory.save()
+
+        package = PackageV2.objects.from_purl(purl="pkg:deb/debian/openssl@1.0.0")
+        impacted_package = ImpactedPackage.objects.get(advisory=advisory)
+        ImpactedPackageAffecting.objects.get_or_create(
+            package=package,
+            impacted_package=impacted_package,
+        )
+
+        url = reverse("package-v3-list")
+        response = self.client.post(
+            url,
+            data={
+                "purls": ["pkg:deb/debian/openssl@1.0.0"],
+                "details": True,
+                "reachability": True,
+            },
+            format="json",
+            HTTP_USER_AGENT="VCIO_API_AGENT",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        vulns = response.data["results"][0]["affected_by_vulnerabilities"]
+        self.assertEqual(len(vulns), 1)
+        self.assertEqual(
+            vulns[0]["introduced_in_patches"],
+            [
+                {
+                    "commit_hash": "1111111111111111111111111111111111111111",
+                    "vcs_url": "https://github.com/openssl/openssl",
+                }
+            ],
+        )
+        self.assertEqual(
+            vulns[0]["fixed_in_patches"],
+            [
+                {
+                    "commit_hash": "2222222222222222222222222222222222222222",
+                    "vcs_url": "https://github.com/openssl/openssl",
+                }
+            ],
+        )
+
+    def test_mixed_bulk_no_pk_collision_leak(self):
+        pypi_advisory = insert_advisory_v2(
+            advisory=AdvisoryDataV2(
+                advisory_id="GHSA-pypi-0001",
+                affected_packages=[
+                    AffectedPackageV2(
+                        package=PackageURL(type="pypi", name="sample"),
+                        affected_version_range=PypiVersionRange.from_string("vers:pypi/=1.0.0"),
+                        introduced_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/example/sample",
+                                commit_hash="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            )
+                        ],
+                        fixed_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/example/sample",
+                                commit_hash="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            )
+                        ],
+                    )
+                ],
+                url="https://github.com/advisories/GHSA-pypi-0001",
+            ),
+            pipeline_id="github_osv_importer_v2",
+            logger=self.logger.write,
+            datasource_id="github_osv",
+        )
+        pypi_advisory.is_latest = True
+        pypi_advisory._all_impacts_unfurled_at = timezone.now()
+        pypi_advisory.save()
+
+        pypi_pkg = PackageV2.objects.from_purl(purl="pkg:pypi/sample@1.0.0")
+        pypi_impact = ImpactedPackage.objects.get(advisory=pypi_advisory)
+        ImpactedPackageAffecting.objects.get_or_create(
+            package=pypi_pkg,
+            impacted_package=pypi_impact,
+        )
+
+        deb_advisory = insert_advisory_v2(
+            advisory=AdvisoryDataV2(
+                advisory_id="CVE-2025-3002",
+                url="https://security-tracker.debian.org/tracker/CVE-2025-3002",
+            ),
+            pipeline_id="debian_importer_v2",
+            logger=self.logger.write,
+            datasource_id="debian",
+        )
+        deb_advisory.is_latest = True
+        deb_advisory._all_impacts_unfurled_at = timezone.now()
+        deb_advisory.save()
+
+        deb_pkg = PackageV2.objects.from_purl(purl="pkg:deb/debian/curl@1.0.0")
+        deb_impact = ImpactedPackage.objects.create(
+            advisory=deb_advisory,
+            base_purl="pkg:deb/debian/curl",
+        )
+        ImpactedPackageAffecting.objects.get_or_create(
+            package=deb_pkg,
+            impacted_package=deb_impact,
+        )
+
+        # Force AdvisorySet.id == deb_advisory.id to reproduce integer PK collision.
+        adv_set = AdvisorySet.objects.create(
+            id=deb_advisory.id,
+            package=pypi_pkg,
+            primary_advisory=pypi_advisory,
+            relation_type="affecting",
+        )
+        AdvisorySetMember.objects.create(advisory_set=adv_set, advisory=pypi_advisory)
+
+        url = reverse("package-v3-list")
+        response = self.client.post(
+            url,
+            data={
+                "purls": [
+                    "pkg:pypi/sample@1.0.0",
+                    "pkg:deb/debian/curl@1.0.0",
+                ],
+                "details": True,
+                "reachability": True,
+            },
+            format="json",
+            HTTP_USER_AGENT="VCIO_API_AGENT",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results_by_purl = {item["purl"]: item for item in response.data["results"]}
+        deb_vulns = results_by_purl["pkg:deb/debian/curl@1.0.0"]["affected_by_vulnerabilities"]
+        self.assertEqual(len(deb_vulns), 1)
+        self.assertEqual(deb_vulns[0]["introduced_in_patches"], [])
+        self.assertEqual(deb_vulns[0]["fixed_in_patches"], [])
+
+    def test_multi_importer_shared_advisory_no_cross_package_patch_bleed(self):
+        shared_advisory = insert_advisory_v2(
+            advisory=AdvisoryDataV2(
+                advisory_id="GHSA-shared-0001",
+                affected_packages=[
+                    AffectedPackageV2(
+                        package=PackageURL(type="pypi", name="pkg-a"),
+                        affected_version_range=PypiVersionRange.from_string("vers:pypi/=1.0.0"),
+                        introduced_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/example/pkg-a",
+                                commit_hash="1111111111111111111111111111111111111111",
+                            )
+                        ],
+                        fixed_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/example/pkg-a",
+                                commit_hash="2222222222222222222222222222222222222222",
+                            )
+                        ],
+                    ),
+                    AffectedPackageV2(
+                        package=PackageURL(type="pypi", name="pkg-b"),
+                        affected_version_range=PypiVersionRange.from_string("vers:pypi/=1.0.0"),
+                        introduced_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/example/pkg-b",
+                                commit_hash="3333333333333333333333333333333333333333",
+                            )
+                        ],
+                        fixed_by_commit_patches=[
+                            PackageCommitPatchData(
+                                vcs_url="https://github.com/example/pkg-b",
+                                commit_hash="4444444444444444444444444444444444444444",
+                            )
+                        ],
+                    ),
+                ],
+                url="https://github.com/advisories/GHSA-shared-0001",
+            ),
+            pipeline_id="github_osv_importer_v2",
+            logger=self.logger.write,
+            datasource_id="github_osv",
+        )
+        shared_advisory.is_latest = True
+        shared_advisory._all_impacts_unfurled_at = timezone.now()
+        shared_advisory.save()
+
+        pkg_a = PackageV2.objects.from_purl(purl="pkg:pypi/pkg-a@1.0.0")
+        pkg_b = PackageV2.objects.from_purl(purl="pkg:pypi/pkg-b@1.0.0")
+
+        impact_a = ImpactedPackage.objects.get(advisory=shared_advisory, base_purl="pkg:pypi/pkg-a")
+        impact_b = ImpactedPackage.objects.get(advisory=shared_advisory, base_purl="pkg:pypi/pkg-b")
+        ImpactedPackageAffecting.objects.get_or_create(package=pkg_a, impacted_package=impact_a)
+        ImpactedPackageAffecting.objects.get_or_create(package=pkg_b, impacted_package=impact_b)
+
+        set_a = AdvisorySet.objects.create(
+            package=pkg_a, primary_advisory=shared_advisory, relation_type="affecting"
+        )
+        AdvisorySetMember.objects.create(advisory_set=set_a, advisory=shared_advisory)
+
+        set_b = AdvisorySet.objects.create(
+            package=pkg_b, primary_advisory=shared_advisory, relation_type="affecting"
+        )
+        AdvisorySetMember.objects.create(advisory_set=set_b, advisory=shared_advisory)
+
+        url = reverse("package-v3-list")
+        response = self.client.post(
+            url,
+            data={
+                "purls": [
+                    "pkg:pypi/pkg-a@1.0.0",
+                    "pkg:pypi/pkg-b@1.0.0",
+                ],
+                "details": True,
+                "reachability": True,
+            },
+            format="json",
+            HTTP_USER_AGENT="VCIO_API_AGENT",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results_by_purl = {item["purl"]: item for item in response.data["results"]}
+
+        vulns_a = results_by_purl["pkg:pypi/pkg-a@1.0.0"]["affected_by_vulnerabilities"]
+        self.assertEqual(
+            vulns_a[0]["introduced_in_patches"],
+            [
+                {
+                    "commit_hash": "1111111111111111111111111111111111111111",
+                    "vcs_url": "https://github.com/example/pkg-a",
+                }
+            ],
+        )
+        self.assertEqual(
+            vulns_a[0]["fixed_in_patches"],
+            [
+                {
+                    "commit_hash": "2222222222222222222222222222222222222222",
+                    "vcs_url": "https://github.com/example/pkg-a",
+                }
+            ],
+        )
+
+        vulns_b = results_by_purl["pkg:pypi/pkg-b@1.0.0"]["affected_by_vulnerabilities"]
+        self.assertEqual(
+            vulns_b[0]["introduced_in_patches"],
+            [
+                {
+                    "commit_hash": "3333333333333333333333333333333333333333",
+                    "vcs_url": "https://github.com/example/pkg-b",
+                }
+            ],
+        )
+        self.assertEqual(
+            vulns_b[0]["fixed_in_patches"],
+            [
+                {
+                    "commit_hash": "4444444444444444444444444444444444444444",
+                    "vcs_url": "https://github.com/example/pkg-b",
+                }
+            ],
+        )
